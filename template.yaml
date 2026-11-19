@@ -1,0 +1,353 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: SmartPark Campus – Cognito, API Gateway, Lambda (API + OCR), S3, DynamoDB, SNS, CloudWatch
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+  AllowReset:
+    Type: String
+    Default: "1"
+    AllowedValues: ["0", "1"]
+    Description: Cho phép nút "Reset dữ liệu demo" (đặt 0 khi chạy thật)
+
+  AllowedOrigin:
+    Type: String
+    Default: "*"
+    Description: Địa chỉ web được phép gọi API/tải ảnh lên S3 (đặt đúng domain frontend khi chạy thật)
+  OcrProvider:
+    Type: String
+    Default: simulated
+    AllowedValues: [simulated, rekognition]
+    Description: simulated = mô phỏng; rekognition = Amazon Rekognition (tính phí theo ảnh)
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Email nhận cảnh báo (để trống nếu không dùng). AWS sẽ gửi email xác nhận đăng ký.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [x86_64]
+    Timeout: 15
+    MemorySize: 512
+
+Resources:
+  # ---------- API Gateway + xác thực Cognito ----------
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: [!Ref AllowedOrigin]
+        AllowHeaders: [Authorization, Content-Type]
+        AllowMethods: [GET, POST, PUT, OPTIONS]
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience: [!Ref UserPoolClient]
+
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub smartpark-${Stage}
+      UsernameConfiguration: { CaseSensitive: false }
+      AdminCreateUserConfig: { AllowAdminCreateUserOnly: true }   # chỉ Lambda (qua /api/auth/register) được tạo tài khoản
+      Policies:
+        PasswordPolicy:   # nới lỏng cho bản demo (mật khẩu demo 6 ký tự); siết lại khi chạy thật
+          MinimumLength: 6
+          RequireLowercase: false
+          RequireUppercase: false
+          RequireNumbers: false
+          RequireSymbols: false
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 8
+      TokenValidityUnits: { AccessToken: hours }
+
+  AdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: { UserPoolId: !Ref UserPool, GroupName: admin }
+  StaffGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: { UserPoolId: !Ref UserPool, GroupName: staff }
+  StudentGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: { UserPoolId: !Ref UserPool, GroupName: student }
+
+  # ---------- Lambda API (FastAPI) ----------
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/smartpark-${Stage}-api
+      RetentionInDays: 14
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub smartpark-${Stage}-api
+      CodeUri: backend/
+      Handler: app.main.handler
+      LoggingConfig: { LogGroup: !Ref ApiLogGroup }
+      Environment:
+        Variables:
+          TABLE_PREFIX: !Sub smartpark-${Stage}-
+          AUTH_MODE: cognito
+          USER_POOL_ID: !Ref UserPool
+          USER_POOL_CLIENT_ID: !Ref UserPoolClient
+          IMAGE_BUCKET: !Sub smartpark-${Stage}-images-${AWS::AccountId}
+          NOTIFY_TOPIC_ARN: !Ref NotifyTopic
+          OCR_PROVIDER: !Ref OcrProvider
+          ALLOW_RESET: !Ref AllowReset
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref UsersTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref VehiclesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SessionsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref TransactionsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref AlertsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref NotificationsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref CapturesTable }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt NotifyTopic.TopicName }
+        - Statement:
+            - Effect: Allow
+              Action: [cognito-idp:AdminCreateUser, cognito-idp:AdminSetUserPassword, cognito-idp:AdminAddUserToGroup]
+              Resource: !GetAtt UserPool.Arn
+            - Effect: Allow
+              Action: s3:PutObject          # để ký URL tải ảnh lên (presigned POST)
+              Resource: !Sub arn:aws:s3:::smartpark-${Stage}-images-${AWS::AccountId}/gate/*
+      Events:
+        PublicAuth:        # đăng nhập/đăng ký: không cần token
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/auth/{proxy+}
+            Method: ANY
+            Auth: { Authorizer: NONE }
+        Any:               # còn lại: bắt buộc token Cognito hợp lệ
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /{proxy+}
+            Method: ANY
+
+  # ---------- Ảnh biển số: S3 -> Lambda OCR -> DynamoDB ----------
+  ImagesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub smartpark-${Stage}-images-${AWS::AccountId}
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 } }]
+      LifecycleConfiguration:   # ảnh có biển số là dữ liệu cá nhân: tự xoá sau 7 ngày
+        Rules: [{ Id: expire-gate-images, Status: Enabled, Prefix: gate/, ExpirationInDays: 7 }]
+      CorsConfiguration:
+        CorsRules: [{ AllowedMethods: [POST], AllowedOrigins: [!Ref AllowedOrigin], AllowedHeaders: ["*"], MaxAge: 3000 }]
+
+  OcrLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/smartpark-${Stage}-ocr
+      RetentionInDays: 14
+
+  OcrFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub smartpark-${Stage}-ocr
+      CodeUri: backend/
+      Handler: app.ocr_worker.handler
+      Timeout: 30
+      LoggingConfig: { LogGroup: !Ref OcrLogGroup }
+      Environment:
+        Variables:
+          TABLE_PREFIX: !Sub smartpark-${Stage}-
+          OCR_PROVIDER: !Ref OcrProvider
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref CapturesTable }
+        - DynamoDBReadPolicy: { TableName: !Ref VehiclesTable }
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub arn:aws:s3:::smartpark-${Stage}-images-${AWS::AccountId}/gate/*
+            - Effect: Allow
+              Action: rekognition:DetectText
+              Resource: "*"
+      Events:
+        ImageUploaded:
+          Type: S3
+          Properties:
+            Bucket: !Ref ImagesBucket
+            Events: s3:ObjectCreated:*
+            Filter: { S3Key: { Rules: [{ Name: prefix, Value: gate/ }] } }
+
+  # ---------- SNS + CloudWatch ----------
+  NotifyTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub smartpark-${Stage}-notify
+
+  NotifyEmail:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties: { TopicArn: !Ref NotifyTopic, Protocol: email, Endpoint: !Ref AlertEmail }
+
+  SecurityAlertFilter:    # đếm các dòng log SMARTPARK_ALERT do notify.event("alert") ghi ra
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiLogGroup
+      FilterPattern: SMARTPARK_ALERT
+      MetricTransformations:
+        - MetricNamespace: SmartPark
+          MetricName: !Sub SecurityAlerts-${Stage}
+          MetricValue: "1"
+          DefaultValue: 0
+
+  SecurityAlertAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Từ 5 cảnh báo bất thường trong 15 phút
+      Namespace: SmartPark
+      MetricName: !Sub SecurityAlerts-${Stage}
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NotifyTopic]
+
+  ApiErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Lambda API báo lỗi
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref ApiFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NotifyTopic]
+
+  OcrErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Lambda OCR báo lỗi
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref OcrFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NotifyTopic]
+
+  # ---------- DynamoDB ----------
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub smartpark-${Stage}-Users
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: username, AttributeType: S }]
+      KeySchema: [{ AttributeName: username, KeyType: HASH }]
+
+  VehiclesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub smartpark-${Stage}-Vehicles
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: plate, AttributeType: S }
+        - { AttributeName: owner, AttributeType: S }
+      KeySchema: [{ AttributeName: plate, KeyType: HASH }]
+      GlobalSecondaryIndexes:
+        - IndexName: by_owner
+          KeySchema: [{ AttributeName: owner, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+
+  SessionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub smartpark-${Stage}-Sessions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: id, AttributeType: S }
+        - { AttributeName: status, AttributeType: S }
+        - { AttributeName: username, AttributeType: S }
+        - { AttributeName: entry_time, AttributeType: S }
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      GlobalSecondaryIndexes:
+        - IndexName: by_status
+          KeySchema: [{ AttributeName: status, KeyType: HASH }, { AttributeName: entry_time, KeyType: RANGE }]
+          Projection: { ProjectionType: ALL }
+        - IndexName: by_user
+          KeySchema: [{ AttributeName: username, KeyType: HASH }, { AttributeName: entry_time, KeyType: RANGE }]
+          Projection: { ProjectionType: ALL }
+
+  TransactionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub smartpark-${Stage}-Transactions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: id, AttributeType: S }
+        - { AttributeName: username, AttributeType: S }
+        - { AttributeName: ts, AttributeType: S }
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      GlobalSecondaryIndexes:
+        - IndexName: by_user
+          KeySchema: [{ AttributeName: username, KeyType: HASH }, { AttributeName: ts, KeyType: RANGE }]
+          Projection: { ProjectionType: ALL }
+
+  AlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub smartpark-${Stage}-Alerts
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+
+  NotificationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub smartpark-${Stage}-Notifications
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+
+  CapturesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub smartpark-${Stage}-Captures
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      TimeToLiveSpecification: { AttributeName: expires_at, Enabled: true }
+
+Outputs:
+  UserPoolId:
+    Description: Dùng cho lệnh tạo tài khoản demo (USER_POOL_ID)
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  ImagesBucketName:
+    Value: !Ref ImagesBucket
+  ApiUrl:
+    Description: Địa chỉ API – đặt vào VITE_API_URL của frontend
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com

@@ -1,0 +1,6 @@
+# DynamoDB Local (cách 1, cần Docker). Cách 2 không cần Docker: `moto_server -p 8001`
+services:
+  dynamodb:
+    image: amazon/dynamodb-local
+    command: -jar DynamoDBLocal.jar -sharedDb -inMemory
+    ports: ["8001:8000"]
