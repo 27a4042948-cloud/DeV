@@ -35,10 +35,7 @@ Mật khẩu 6 ký tự chỉ để demo; chính sách mật khẩu Cognito tron
 
 ---
 
-## Phần A – Cài công cụ (một lần)
-Python 3.10+, Node 18+, Git, AWS CLI v2, AWS SAM CLI, Docker (cần cho `sam build --use-container`), VS Code + AWS Toolkit.
-
-## Phần B – Chạy hoàn toàn trên máy (không tốn tiền AWS)
+## Phần A – Chạy hoàn toàn trên máy (không tốn tiền AWS)
 
 Chế độ local dùng token tự ký, DynamoDB giả lập, ảnh gửi thẳng vào API (không qua S3).
 
@@ -56,12 +53,12 @@ export DYNAMODB_ENDPOINT=http://127.0.0.1:8001 TABLE_PREFIX=smartpark-
 
 Thử OCR mô phỏng: ở tài khoản `staff`, chọn một ảnh bất kỳ có **tên file chứa biển số**, ví dụ `29-B1 123.45.jpg`.
 
-## Phần C – Nối tài khoản AWS
+## Phần B – Nối tài khoản AWS
 1. Tạo tài khoản AWS, bật MFA cho root, không dùng root hằng ngày.
 2. Billing → **Budgets**: đặt ngưỡng (ví dụ 5 USD/tháng) có báo email.
 3. `aws configure sso` (khuyến nghị) hoặc `aws configure`, region `ap-southeast-1`. Kiểm tra: `aws sts get-caller-identity`.
 
-## Phần D – Triển khai lên AWS
+## Phần C – Triển khai lên AWS
 
 Mở terminal **mới** (không còn biến `DYNAMODB_ENDPOINT`, `AWS_ACCESS_KEY_ID=test…` của phần B), ở thư mục gốc:
 
@@ -98,7 +95,7 @@ cd frontend && echo "VITE_API_URL=<ApiUrl>" > .env.local && npm run dev
 **Cập nhật code:** `sam build --use-container && sam deploy`.
 **Dọn dẹp sau khi demo:** xoá ảnh còn trong bucket nếu có, rồi `sam delete --stack-name smartpark-dev`.
 
-## Phần E – GitHub, làm việc nhóm
+## Phần D – GitHub, làm việc nhóm
 ```bash
 git init -b main && git add . && git commit -m "feat: SmartPark Campus"
 git remote add origin https://github.com/<tai-khoan>/smartpark-campus.git && git push -u origin main
