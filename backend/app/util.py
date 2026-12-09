@@ -1,4 +1,5 @@
 import datetime as dt
+import re
 #Múi giờ
 VN = dt.timezone(dt.timedelta(hours=7))
 #Nhận thời gian thực hiện tại
@@ -11,3 +12,11 @@ def norm(plate: str) -> str:
 # Chuyển định dạng biển số viết cho chuẩn
 def fmt_plate(p: str) -> str:
     return f"{p[:2]}-{p[2:4]} {p[4:7]}.{p[7:]}" if len(p) == 9 else p
+
+# Biển xe máy/ô tô sau khi chuẩn hoá: 2 số tỉnh + 1-2 chữ + 4-6 số
+PLATE_OK = re.compile(r"\d{2}[A-ZĐ]{1,2}\d{4,6}")
+def valid_plate(p: str) -> bool:
+    return 7 <= len(p) <= 10 and bool(PLATE_OK.fullmatch(p))
+# Mã thẻ từ: đầu đọc thẻ thường gõ ra một chuỗi chữ/số
+def norm_card(c: str) -> str:
+    return "".join(ch for ch in (c or "").upper() if ch.isalnum())

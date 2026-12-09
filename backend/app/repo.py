@@ -1,6 +1,7 @@
 """Lớp truy cập DynamoDB bằng boto3. Chạy được với DynamoDB Local, moto và DynamoDB thật
 (đổi bằng biến môi trường DYNAMODB_ENDPOINT / TABLE_PREFIX)."""
 import os
+import time
 from decimal import Decimal
 
 import boto3
@@ -14,6 +15,9 @@ class Exists(Exception): ...
 class Duplicate(Exception): ...      # giao dịch đã tồn tại -> chống trừ tiền trùng
 class NotActive(Exception): ...      # phiên gửi xe không còn mở
 class Conflict(Exception): ...       # tranh chấp ghi liên tiếp
+class AlreadyInside(Exception): ...  # biển số đang có phiên mở
+class ZoneFull(Exception): ...
+class CardTaken(Exception): ...      # thẻ đã cấp cho người khác
 class Insufficient(Exception):
     def __init__(self, balance): self.balance = balance
 
@@ -95,17 +99,10 @@ def recent_sessions(n=15):
     rows = query("Sessions", "by_status", "status", "active", limit=n) + query("Sessions", "by_status", "status", "completed", limit=n)
     return sorted(rows, key=lambda s: s["exit_time"] or s["entry_time"], reverse=True)[:n]
 
-def set_location(sid, loc):
-    try:
-        T("Sessions").update_item(
-            Key={"id": sid}, UpdateExpression="SET #l = :l", ConditionExpression="#s = :a",
-            ExpressionAttributeNames={"#l": "location", "#s": "status"}, ExpressionAttributeValues={":l": _ddb(loc), ":a": "active"})
-    except ClientError as e:
-        if e.response["Error"]["Code"] == "ConditionalCheckFailedException": raise NotActive()
-        raise
-
 def txs_of(un, limit=60): return query("Transactions", "by_user", "username", un, limit=limit)
 def all_txs(): return scan("Transactions")
+
+def get_session(sid): return clean(T("Sessions").get_item(Key={"id": sid}, ConsistentRead=True).get("Item"))
 
 def put_alert(a): put("Alerts", a)
 def all_alerts(): return scan("Alerts")
@@ -134,14 +131,102 @@ def put_notification(n): put("Notifications", n)
 def notifications(): return scan("Notifications")
 
 
+# ---- khoá và bộ đếm (bảng Locks) ----
+def get_lock(lid):
+    return clean(T("Locks").get_item(Key={"id": lid}, ConsistentRead=True).get("Item"))
+
+def zone_count(zid):
+    return (get_lock(f"ZONE#{zid}") or {}).get("used", 0)
+
+def user_by_card(card):
+    l = get_lock(f"CARD#{card}")
+    return get_user(l["ref"]) if l else None
+
+def session_by_plate(plate):
+    l = get_lock(f"PLATE#{plate}")
+    return get_session(l["ref"]) if l else None
+
+def _new(table, item, key="id"):
+    """Put chỉ thành công khi khoá chưa tồn tại."""
+    return {"Put": {"TableName": tn(table), "Item": _ddb(item), "ConditionExpression": f"attribute_not_exists({key})"}}
+
+def _zone(zid, delta, capacity=None):
+    """Tăng/giảm số xe của khu; có capacity thì từ chối khi khu đã đầy."""
+    u = {"TableName": tn("Locks"), "Key": {"id": f"ZONE#{zid}"}, "UpdateExpression": "ADD #u :d",
+         "ExpressionAttributeNames": {"#u": "used"}, "ExpressionAttributeValues": {":d": delta}}
+    if capacity is not None:
+        u["ConditionExpression"] = "attribute_not_exists(#u) OR #u < :cap"
+        u["ExpressionAttributeValues"][":cap"] = capacity
+    return {"Update": u}
+
+def _transact(items):
+    """Ghi tất cả hoặc không ghi gì. Trả None nếu thành công, ngược lại trả danh sách mã lỗi theo thứ tự items."""
+    try:
+        res().meta.client.transact_write_items(TransactItems=items)
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "TransactionCanceledException": raise
+        return [r.get("Code") for r in e.response.get("CancellationReasons", [])]
+    return None
+
+def _failed(codes, i):
+    return len(codes) > i and codes[i] == "ConditionalCheckFailed"
+
+def open_session(s, capacity):
+    """Mở phiên: khoá biển số + tạo phiên + tăng bộ đếm khu trong MỘT transaction."""
+    items = [_new("Locks", {"id": f"PLATE#{s['plate']}", "ref": s["id"]}), _new("Sessions", s), _zone(s["zone"], 1, capacity)]
+    for i in range(5):
+        codes = _transact(items)
+        if codes is None: return
+        if _failed(codes, 0): raise AlreadyInside()
+        if _failed(codes, 2): raise ZoneFull()
+        time.sleep(0.05 * (i + 1))  # tranh chấp với giao dịch khác -> thử lại
+    raise Conflict()
+
+def update_location(s, zone, loc, capacity):
+    """Lưu vị trí; nếu sinh viên đỗ ở khu khác khu được xếp thì chuyển số đếm sang khu đó."""
+    up = {"TableName": tn("Sessions"), "Key": {"id": s["id"]}, "UpdateExpression": "SET #z = :n, #l = :l",
+          "ConditionExpression": "#s = :a AND #z = :o", "ExpressionAttributeNames": {"#z": "zone", "#l": "location", "#s": "status"},
+          "ExpressionAttributeValues": {":n": zone, ":o": s["zone"], ":a": "active", ":l": _ddb(loc)}}
+    items = [{"Update": up}]
+    if zone != s["zone"]: items += [_zone(s["zone"], -1), _zone(zone, 1, capacity)]
+    codes = _transact(items)
+    if codes is None: return
+    if _failed(codes, 0): raise NotActive()
+    if _failed(codes, 2): raise ZoneFull()
+    raise Conflict()
+
+def create_student(user, vehicle):
+    """Tạo hồ sơ và xe cùng lúc, không để lại tài khoản thiếu xe."""
+    if _transact([_new("Users", user, "username"), _new("Vehicles", vehicle, "plate")]) is not None:
+        raise Exists()
+
+def assign_card(username, card):
+    """Cấp, đổi hoặc thu hồi (card=None) thẻ từ."""
+    old = get_user(username).get("card_id")
+    if card == old: return
+    up = {"TableName": tn("Users"), "Key": {"username": username}, "ExpressionAttributeNames": {"#c": "card_id"}}
+    vals = {}
+    if card: up["UpdateExpression"] = "SET #c = :n"; vals[":n"] = card
+    else: up["UpdateExpression"] = "REMOVE #c"
+    if old: up["ConditionExpression"] = "#c = :o"; vals[":o"] = old
+    else: up["ConditionExpression"] = "attribute_not_exists(#c)"
+    if vals: up["ExpressionAttributeValues"] = vals
+    items = [{"Update": up}]
+    if card: items.append(_new("Locks", {"id": f"CARD#{card}", "ref": username}))
+    if old: items.append({"Delete": {"TableName": tn("Locks"), "Key": {"id": f"CARD#{old}"}}})
+    codes = _transact(items)
+    if codes is None: return
+    if card and _failed(codes, 1): raise CardTaken()
+    raise Conflict()
+
 def settle(username, delta, ref, note, session_id=None):
-    """Cộng/trừ ví + ghi giao dịch (+ đóng phiên gửi xe) trong MỘT transaction DynamoDB.
-    - Put giao dịch có điều kiện attribute_not_exists -> không bao giờ trừ tiền 2 lần cho cùng 1 ref.
-    - Update số dư có điều kiện balance = giá trị vừa đọc (khoá lạc quan) -> không lệch số dư khi 2 yêu cầu song song."""
-    client = res().meta.client
+    """Cộng/trừ ví + ghi giao dịch (+ đóng phiên, mở khoá biển số, giảm bộ đếm khu) trong MỘT transaction.
+    - Giao dịch có điều kiện attribute_not_exists -> cùng một ref không bao giờ được tính 2 lần.
+    - Số dư có điều kiện balance = giá trị vừa đọc (khoá lạc quan). Ví không được âm."""
     typ = "fee" if delta < 0 else "topup"
-    for _ in range(3):
+    for i in range(5):
         u = get_user(username); old = u["balance"]; new = old + delta
+        if get("Transactions", id=f"T-{typ}-{ref}"): raise Duplicate()
         if new < 0: raise Insufficient(old)
         ts = now().isoformat()
         tx = {"id": f"T-{typ}-{ref}", "username": username, "type": typ, "amount": delta, "ts": ts, "note": note, "balance_after": new}
@@ -149,20 +234,21 @@ def settle(username, delta, ref, note, session_id=None):
             {"Update": {"TableName": tn("Users"), "Key": {"username": username}, "UpdateExpression": "SET #b = :n",
                         "ConditionExpression": "#b = :o", "ExpressionAttributeNames": {"#b": "balance"},
                         "ExpressionAttributeValues": {":n": new, ":o": old}}},
-            {"Put": {"TableName": tn("Transactions"), "Item": tx, "ConditionExpression": "attribute_not_exists(id)"}},
+            _new("Transactions", tx),
         ]
         if session_id:
-            items.append({"Update": {"TableName": tn("Sessions"), "Key": {"id": session_id},
-                          "UpdateExpression": "SET #s = :c, exit_time = :t, fee = :f", "ConditionExpression": "#s = :a",
-                          "ExpressionAttributeNames": {"#s": "status"},
-                          "ExpressionAttributeValues": {":c": "completed", ":t": ts, ":f": -delta, ":a": "active"}}})
-        try:
-            client.transact_write_items(TransactItems=items)
-            return tx
-        except ClientError as e:
-            if e.response["Error"]["Code"] != "TransactionCanceledException": raise
-            codes = [r.get("Code") for r in e.response.get("CancellationReasons", [])]
-            if len(codes) > 1 and codes[1] == "ConditionalCheckFailed": raise Duplicate()
-            if len(codes) > 2 and codes[2] == "ConditionalCheckFailed": raise NotActive()
-            # còn lại: số dư vừa bị đổi bởi yêu cầu khác -> đọc lại và thử tiếp
+            s = get_session(session_id)
+            items += [
+                {"Update": {"TableName": tn("Sessions"), "Key": {"id": session_id},
+                            "UpdateExpression": "SET #s = :c, exit_time = :t, fee = :f", "ConditionExpression": "#s = :a AND #z = :z",
+                            "ExpressionAttributeNames": {"#s": "status", "#z": "zone"},
+                            "ExpressionAttributeValues": {":c": "completed", ":t": ts, ":f": -delta, ":a": "active", ":z": s["zone"]}}},
+                {"Delete": {"TableName": tn("Locks"), "Key": {"id": f"PLATE#{s['plate']}"}}},
+                _zone(s["zone"], -1),
+            ]
+        codes = _transact(items)
+        if codes is None: return tx
+        if _failed(codes, 1): raise Duplicate()
+        if session_id and _failed(codes, 2) and get_session(session_id)["status"] != "active": raise NotActive()
+        time.sleep(0.05 * (i + 1))  # số dư/khu vừa đổi -> đọc lại và thử tiếp
     raise Conflict()

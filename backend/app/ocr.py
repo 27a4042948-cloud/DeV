@@ -1,14 +1,13 @@
 """Mô-đun nhận diện biển số, thay được nhà cung cấp bằng biến OCR_PROVIDER:
-  simulated   – mô phỏng (đọc biển số từ tên file, hoặc chọn ngẫu nhiên) – mặc định
+  simulated   – mô phỏng (chỉ đọc biển số từ tên file) – mặc định
   rekognition – Amazon Rekognition DetectText (tính phí theo ảnh; độ chính xác phải tự kiểm thử)
 Cả hai đều dùng chung luồng: ảnh -> S3 -> Lambda (ocr_worker) -> process_capture -> DynamoDB."""
 import os, random, re
 import boto3
 from . import repo
-from .util import now
+from .util import now, valid_plate
 
 FILENAME_RE = re.compile(r"(\d{2})[-_ ]?([A-Z]\d)[-_ ]?(\d{3})[._-]?(\d{2})", re.I)
-PLATE_RE = re.compile(r"\d{2}[A-Z][A-Z0-9]?\d{4,5}")
 
 
 def provider_name():
@@ -16,11 +15,15 @@ def provider_name():
 
 
 def parse_plate(lines):
-    """lines: [(văn bản, độ tin cậy 0-100)]. Biển 2 dòng ('29-B1' + '123.45') được ghép lại."""
-    if not lines: return None
-    joined = "".join(re.sub(r"[^0-9A-Z]", "", t.upper()) for t, _ in lines)
-    m = PLATE_RE.search(joined)
-    return (m.group(0), round(min(c for _, c in lines) / 100, 2)) if m else None
+    """lines: [(văn bản, độ tin cậy 0-100)]. Thử từng dòng, rồi ghép 2 dòng liền nhau (biển 2 dòng).
+    Độ tin cậy chỉ tính trên các dòng thuộc biển số, bỏ qua chữ khác trong ảnh."""
+    clean = [(re.sub(r"[^0-9A-ZĐ]", "", t.upper()), c) for t, c in lines]
+    for size in (1, 2):
+        for i in range(len(clean) - size + 1):
+            part = clean[i:i + size]
+            plate = "".join(t for t, _ in part)
+            if valid_plate(plate): return plate, round(min(c for _, c in part) / 100, 2)
+    return None
 
 
 _rek = None
@@ -35,7 +38,7 @@ def _rekognition():
 def _simulated(image: bytes, hint: str):
     m = FILENAME_RE.search(hint or "")
     if m: plate, conf = "".join(m.groups()).upper(), round(random.uniform(0.9, 0.99), 2)
-    else: plate, conf = random.choice([v["plate"] for v in repo.all_vehicles()]), round(random.uniform(0.88, 0.99), 2)
+    else: return None, 0  # mô phỏng không đoán bừa: nhân viên nhập tay
     if random.random() < 0.08 and plate[-1].isdigit():  # giả lập đọc sai 1 ký tự
         plate, conf = plate[:-1] + str((int(plate[-1]) + 1) % 10), round(random.uniform(0.55, 0.75), 2)
     return plate, conf

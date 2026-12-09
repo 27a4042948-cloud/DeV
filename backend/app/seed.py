@@ -49,6 +49,7 @@ def build():
             if p not in plates:
                 plates.add(p); break
         vehicles[p] = {"plate": p, "owner": u, "model": rng.choice(MODELS), "color": rng.choice(["Đen", "Trắng", "Đỏ", "Xanh", "Xám"])}
+        users[u]["card_id"] = f"TH{i:04d}"  # thẻ từ mô phỏng
         students.append(u)
     low = students[-2:]  # 2 sinh viên ít tiền để demo cảnh báo thiếu số dư
 
@@ -73,26 +74,23 @@ def build():
             exit_ = min(entry + dt.timedelta(minutes=rng.randint(120, 480)), day.replace(hour=22, minute=30))
             z = rng.choices(ZONES, [0.45, 0.35, 0.2])[0]
             s = f"S-{sid:05d}"
-            sessions[s] = {"id": s, "plate": plate, "username": u, "zone": z["id"], "slot": f"{z['id']}-{rng.randint(1, z['capacity'])}",
+            sessions[s] = {"id": s, "plate": plate, "username": u, "zone": z["id"],
                            "entry_time": entry.isoformat(), "exit_time": exit_.isoformat(), "fee": FEE, "status": "completed", "location": None}
             add_tx(u, "fee", -FEE, exit_, s, f"Phí gửi xe {plate}")
 
     # --- xe đang gửi hôm nay ---
-    taken = {z["id"]: set() for z in ZONES}
+    used = {z["id"]: 0 for z in ZONES}
     for u in rng.sample([x for x in students if users[x]["balance"] >= FEE], 26):
         plate = next(p for p, v in vehicles.items() if v["owner"] == u)
-        while True:
-            z = rng.choices(ZONES, [0.45, 0.35, 0.2])[0]
-            slot = rng.randint(1, z["capacity"])
-            if slot not in taken[z["id"]]:
-                taken[z["id"]].add(slot); break
+        z = rng.choices(ZONES, [0.45, 0.35, 0.2])[0]
+        used[z["id"]] += 1
         sid += 1
         s = f"S-{sid:05d}"
         loc = None
         if rng.random() < 0.6:
             loc = {"lat": round(z["lat"] + rng.uniform(-2e-4, 2e-4), 6), "lng": round(z["lng"] + rng.uniform(-2e-4, 2e-4), 6),
-                   "note": "GPS mô phỏng", "ts": n.isoformat()}
-        sessions[s] = {"id": s, "plate": plate, "username": u, "zone": z["id"], "slot": f"{z['id']}-{slot}",
+                   "zone": z["id"], "row": "", "source": "seed", "ts": n.isoformat()}
+        sessions[s] = {"id": s, "plate": plate, "username": u, "zone": z["id"],
                        "entry_time": (n - dt.timedelta(minutes=rng.randint(15, 360))).isoformat(), "exit_time": None,
                        "fee": None, "status": "active", "location": loc}
 
@@ -100,6 +98,9 @@ def build():
     add_alert("PLATE_MISMATCH", "danger", "Biển số quét ở cổng ra không khớp thẻ sinh viên sv007", n - dt.timedelta(minutes=70), "sv007")
     add_alert("DUPLICATE_TXN", "info", "Đã chặn yêu cầu trừ phí trùng cho phiên S-00100", n - dt.timedelta(minutes=45), "sv012", "resolved")
     add_alert("UNREGISTERED_PLATE", "warning", "Xe biển 29Z999999 chưa đăng ký tài khoản", n - dt.timedelta(minutes=20))
-    notes = [{"id": "N-001", "title": "Cao điểm 7h–8h", "message": "Khu A thường đầy vào 7h–8h, hãy ưu tiên Khu C (Thư viện).", "ts": n.isoformat()}]
-    return {"config": {"fee": FEE}, "zones": ZONES, "users": users, "vehicles": vehicles, "sessions": sessions,
+    notes = [{"id": "N-001", "title": "Cao điểm 7h–8h", "message": "Khu D2 thường đông vào 7h–8h, hãy ưu tiên Khu Sân bóng.", "ts": n.isoformat()}]
+    locks = [{"id": f"CARD#{users[u]['card_id']}", "ref": u} for u in students]
+    locks += [{"id": f"PLATE#{x['plate']}", "ref": x["id"]} for x in sessions.values() if x["status"] == "active"]
+    locks += [{"id": f"ZONE#{k}", "used": v} for k, v in used.items()]
+    return {"locks": locks, "config": {"fee": FEE}, "zones": ZONES, "users": users, "vehicles": vehicles, "sessions": sessions,
             "transactions": txs, "alerts": alerts, "notifications": notes}

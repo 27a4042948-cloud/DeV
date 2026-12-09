@@ -7,5 +7,6 @@ TABLES = {
     "Transactions": {"key": "id", "gsis": [("by_user", "username", "ts")]},
     "Alerts": {"key": "id", "gsis": []},
     "Notifications": {"key": "id", "gsis": []},
+    "Locks": {"key": "id", "gsis": []},     # khoá PLATE#, CARD# và bộ đếm ZONE#
     "Captures": {"key": "id", "gsis": []},  # kết quả nhận diện biển số từ ảnh (S3 -> Lambda OCR)
 }

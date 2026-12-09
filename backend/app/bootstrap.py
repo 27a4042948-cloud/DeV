@@ -36,7 +36,7 @@ def seed(wipe_first=False):
     if wipe_first: wipe()
     d = build()
     data = {"Users": d["users"].values(), "Vehicles": d["vehicles"].values(), "Sessions": d["sessions"].values(),
-            "Transactions": d["transactions"].values(), "Alerts": d["alerts"].values(), "Notifications": d["notifications"]}
+            "Transactions": d["transactions"].values(), "Alerts": d["alerts"].values(), "Notifications": d["notifications"], "Locks": d["locks"]}
     for name, items in data.items():
         with repo.T(name).batch_writer() as bw:
             for it in items: bw.put_item(Item=repo._ddb(it))
