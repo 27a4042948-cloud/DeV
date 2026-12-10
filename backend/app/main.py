@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from . import auth, notify, ocr, repo
 from .config import FEE, ZONES
-from .util import norm, norm_card, fmt_plate, now, valid_plate
+from .util import norm, norm_card, fmt_plate, now, valid_plate, vnd
 
 app = FastAPI(title="SmartPark Campus API")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -120,7 +120,7 @@ def me(u=Depends(need())):
 def zones(u=Depends(need())):
     zs = zone_status()
     best = max(zs, key=lambda z: z["free"])
-    return {"zones": zs, "recommended": best["id"] if best["free"] else None}
+    return {"zones": zs, "recommended": best["id"] if best["free"] else None, "fee": FEE}
 
 @app.get("/api/notifications")
 def notifications(u=Depends(need())):
@@ -292,7 +292,7 @@ def gate_entry(b: Entry, st=Depends(need("staff", "admin"))):
         fail(409, "ALREADY_INSIDE", "Xe này đã có phiên gửi đang mở")
     if owner["balance"] < FEE:
         raise_alert("INSUFFICIENT_BALANCE", "warning", f"{owner['username']} không đủ số dư để vào bãi ({fmt_plate(plate)})", owner["username"])
-        fail(402, "INSUFFICIENT_BALANCE", f"Số dư {owner['balance']:,}đ không đủ (tối thiểu {FEE:,}đ)")
+        fail(402, "INSUFFICIENT_BALANCE", f"Số dư {vnd(owner['balance'])} không đủ (tối thiểu {vnd(FEE)})")
     if b.zone:  # nhân viên chọn khu
         z = zone_of(b.zone)
         if not z: fail(422, "BAD_ZONE", "Khu không tồn tại")
@@ -328,7 +328,7 @@ def gate_exit(b: Exit, st=Depends(need("staff", "admin"))):
         tx = repo.settle(owner["username"], -FEE, s["id"], f"Phí gửi xe {fmt_plate(plate)}", session_id=s["id"])
     except repo.Insufficient as e:
         raise_alert("INSUFFICIENT_BALANCE", "warning", f"{owner['username']} không đủ số dư để ra bãi ({fmt_plate(plate)})", owner["username"])
-        fail(402, "INSUFFICIENT_BALANCE", f"Số dư {e.balance:,}đ không đủ phí {FEE:,}đ – yêu cầu nạp thêm")
+        fail(402, "INSUFFICIENT_BALANCE", f"Số dư {vnd(e.balance)} không đủ phí {vnd(FEE)} – yêu cầu nạp thêm")
     except repo.Duplicate:
         raise_alert("DUPLICATE_TXN", "info", f"Đã chặn yêu cầu trừ phí trùng cho phiên {s['id']}", s["username"])
         fail(409, "DUPLICATE_TXN", "Giao dịch của phiên này đã được xử lý")
@@ -338,7 +338,25 @@ def gate_exit(b: Exit, st=Depends(need("staff", "admin"))):
         fail(409, "CONFLICT", "Hệ thống đang bận, vui lòng thử lại")
     s.update(status="completed", exit_time=tx["ts"], fee=FEE)
     notify.event("exit", plate=plate, fee=FEE, user=owner["username"], balance=tx["balance_after"])
-    return {"session": s, "owner": owner["full_name"], "message": f"Đã trừ {FEE:,}đ – số dư còn {tx['balance_after']:,}đ"}
+    return {"session": s, "owner": owner["full_name"], "message": f"Đã trừ {vnd(FEE)} – số dư còn {vnd(tx['balance_after'])}"}
+
+@app.get("/api/gate/lookup")
+def gate_lookup(plate: str, card_id: str = "", st=Depends(need("staff", "admin"))):
+    """Cho màn hình cổng xem trước kết quả đối chiếu. Quyết định cuối cùng vẫn nằm ở /gate/entry và /gate/exit."""
+    p, card = norm(plate), norm_card(card_id)
+    v, s = repo.get_vehicle(p), repo.session_by_plate(p)
+    uname = v["owner"] if v else (s["username"] if s else None)
+    out = {"plate": p, "display": fmt_plate(p), "registered": bool(v), "fee": FEE, "card": "none", "owner": None, "session": None}
+    if uname:
+        o = repo.get_user(uname)
+        out["owner"] = {"username": o["username"], "name": o["full_name"], "balance": o["balance"], "model": (v or {}).get("model", "")}
+    if card:
+        holder = repo.user_by_card(card)
+        out["card"] = "unknown" if not holder else ("match" if holder["username"] == uname else "mismatch")
+    if s:
+        out["session"] = {"entry_time": s["entry_time"], "zone": s["zone"], "zone_name": (zone_of(s["zone"]) or {}).get("name", s["zone"]),
+                          "minutes": mins_since(s["entry_time"])}
+    return out
 
 @app.get("/api/gate/alerts")
 def gate_alerts(st=Depends(need("staff", "admin"))):
@@ -380,7 +398,7 @@ def stats(a=Depends(need("admin"))):
     return {
         "parked": sum(z["used"] for z in zs), "capacity": sum(z["capacity"] for z in zs),
         "entries_today": cnt[today.isoformat()], "revenue_today": rev[today.isoformat()],
-        "open_alerts": sum(a["status"] == "open" for a in alerts), "students": len(studs),
+        "open_alerts": sum(a["status"] == "open" for a in alerts), "students": len(studs), "fee": FEE,
         "total_balance": sum(u["balance"] for u in studs),
         "paid_today": sum(t["type"] == "fee" and t["ts"][:10] == today_s for t in repo.all_txs()),
         "failed_today": sum(a["type"] == "INSUFFICIENT_BALANCE" and a["ts"][:10] == today_s for a in alerts),
@@ -404,7 +422,21 @@ def resolve(aid: str, a=Depends(need("admin"))):
 def users(a=Depends(need("admin"))):
     plates, inside = {}, {s["username"] for s in repo.active_sessions()}
     for v in repo.all_vehicles(): plates.setdefault(v["owner"], []).append(fmt_plate(v["plate"]))
-    return [{**pub(u), "plates": plates.get(u["username"], []), "inside": u["username"] in inside} for u in repo.students()]
+    # card_id luôn có mặt (None nếu chưa cấp thẻ) để frontend không phải đoán trường có tồn tại hay không
+    return [{**pub(u), "card_id": u.get("card_id"), "plates": plates.get(u["username"], []), "inside": u["username"] in inside} for u in repo.students()]
+
+@app.get("/api/admin/sessions")
+def admin_sessions(a=Depends(need("admin"))):
+    names = {u["username"]: u["full_name"] for u in repo.scan("Users")}
+    rows = sorted(repo.all_sessions(), key=lambda s: s["entry_time"], reverse=True)[:200]
+    return [{**s, "plate_display": fmt_plate(s["plate"]), "owner": names.get(s["username"], s["username"]),
+             "zone_name": (zone_of(s["zone"]) or {}).get("name", s["zone"])} for s in rows]
+
+@app.get("/api/admin/transactions")
+def admin_transactions(a=Depends(need("admin"))):
+    names = {u["username"]: u["full_name"] for u in repo.scan("Users")}
+    rows = sorted(repo.all_txs(), key=lambda t: t["ts"], reverse=True)[:200]
+    return [{**t, "owner": names.get(t["username"], t["username"])} for t in rows]
 
 class Card(BaseModel):
     card_id: str = ""  # để trống = thu hồi thẻ
