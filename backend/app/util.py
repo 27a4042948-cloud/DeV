@@ -11,7 +11,9 @@ def norm(plate: str) -> str:
     return "".join(c for c in (plate or "").upper() if c.isalnum())
 # Chuyển định dạng biển số viết cho chuẩn
 def fmt_plate(p: str) -> str:
-    return f"{p[:2]}-{p[2:4]} {p[4:7]}.{p[7:]}" if len(p) == 9 else p
+    if len(p) == 9: return f"{p[:4]}-{p[4:7]}.{p[7:]}"
+    if len(p) == 8: return f"{p[:4]}-{p[4:]}"
+    return p
 
 # Biển xe máy/ô tô sau khi chuẩn hoá: 2 số tỉnh + 1-2 chữ + 4-6 số
 PLATE_OK = re.compile(r"\d{2}[A-ZĐ]{1,2}\d{4,6}")
@@ -20,3 +22,7 @@ def valid_plate(p: str) -> bool:
 # Mã thẻ từ: đầu đọc thẻ thường gõ ra một chuỗi chữ/số
 def norm_card(c: str) -> str:
     return "".join(ch for ch in (c or "").upper() if ch.isalnum())
+
+# 124000 -> "124.000 đ" (dấu chấm ngăn cách hàng nghìn như giao diện)
+def vnd(n) -> str:
+    return f"{int(n):,}".replace(",", ".") + " đ"
