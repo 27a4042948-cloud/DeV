@@ -4,7 +4,7 @@ os.environ.pop("DYNAMODB_ENDPOINT", None)
 
 import pytest
 from moto import mock_aws
-from app import repo, bootstrap
+from App import repo, bootstrap
 
 
 @pytest.fixture(scope="session", autouse=True)
